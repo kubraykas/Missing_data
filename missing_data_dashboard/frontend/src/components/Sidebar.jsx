@@ -42,7 +42,6 @@ export default function Sidebar({ methods }) {
       const sid = await ensureSession()
       const info = await api.uploadFile(sid, file)
       handleDataLoaded(info)
-      setActiveView('prep')
       setUploadDone(true)
       setTimeout(() => setUploadDone(false), 2500)
     } catch (err) {

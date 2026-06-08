@@ -4,7 +4,7 @@ import * as api from '../api'
 import PlotlyChart from '../components/PlotlyChart'
 // getDataCorrelationChart is used via api.*
 
-function DataTable({ data }) {
+export function DataTable({ data }) {
   if (!data) return null
   const { columns, rows } = data
   return (
@@ -59,7 +59,7 @@ function MissingStatsTable({ stats }) {
 }
 
 export default function DataView() {
-  const { sessionId, dataInfo } = useApp()
+  const { sessionId, dataInfo, loadVersion } = useApp()
   const [preview, setPreview] = useState(null)
   const [missingStats, setMissingStats] = useState(null)
   const [barChart, setBarChart] = useState(null)
@@ -70,6 +70,9 @@ export default function DataView() {
   const [chartLoading, setChartLoading] = useState(false)
   const [chartError, setChartError] = useState(null)
   const [activeTab, setActiveTab] = useState('table')
+  const [showAll, setShowAll] = useState(false)
+  const [allPreview, setAllPreview] = useState(null)
+  const [allLoading, setAllLoading] = useState(false)
 
   useEffect(() => {
     if (!sessionId || !dataInfo) return
@@ -80,6 +83,8 @@ export default function DataView() {
     setMatChart(null)
     setHeatChart(null)
     setCorrChart(null)
+    setShowAll(false)
+    setAllPreview(null)
     Promise.all([
       api.getPreview(sessionId),
       api.getMissingStats(sessionId),
@@ -88,7 +93,18 @@ export default function DataView() {
       setMissingStats(stats)
       setLoading(false)
     }).catch(() => setLoading(false))
-  }, [sessionId, dataInfo])
+  }, [sessionId, loadVersion])
+
+  const loadAllRows = async () => {
+    if (!sessionId || !dataInfo) return
+    setAllLoading(true)
+    try {
+      const data = await api.getPreview(sessionId, dataInfo.rows)
+      setAllPreview(data)
+      setShowAll(true)
+    } catch {}
+    finally { setAllLoading(false) }
+  }
 
   const loadChart = async (name) => {
     if (!sessionId) return
@@ -178,7 +194,19 @@ export default function DataView() {
         </div>
         <div className="card-body">
           {loading && <div className="loading-row"><div className="spinner" /> Veriler yükleniyor...</div>}
-          {!loading && activeTab === 'table'   && <DataTable data={preview} />}
+          {!loading && activeTab === 'table' && (
+            <>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8, gap: 8 }}>
+                {showAll
+                  ? <button className="btn btn-outline btn-sm" onClick={() => setShowAll(false)}>İlk 50 Satırı Göster</button>
+                  : <button className="btn btn-outline btn-sm" onClick={loadAllRows} disabled={allLoading}>
+                      {allLoading ? <><span className="spinner" style={{ marginRight: 4 }} /> Yükleniyor...</> : `Tümünü Göster (${dataInfo?.rows?.toLocaleString()} satır)`}
+                    </button>
+                }
+              </div>
+              <DataTable data={showAll && allPreview ? allPreview : preview} />
+            </>
+          )}
           {!loading && activeTab === 'stats'   && <MissingStatsTable stats={missingStats} />}
           {!loading && ['bar','matrix','correlation'].includes(activeTab) && (
             chartError

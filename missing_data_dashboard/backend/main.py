@@ -5,8 +5,17 @@ import io
 import json
 import asyncio
 import traceback
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional
+
+# ── .env yükle ──────────────────────────────────────────────────────────────
+try:
+    from dotenv import load_dotenv
+    _env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), '.env')
+    load_dotenv(_env_path)
+except ImportError:
+    pass
 
 _executor = ThreadPoolExecutor(max_workers=4)
 
@@ -308,6 +317,60 @@ def preprocess_data(sid: str, body: PrepRequest):
                 df = df.dropna(how="all")
                 log.append(f"{before - len(df)} tamamen boş satır silindi")
 
+            elif op == "drop_rows_by_index":
+                indices = params.get("indices", [])
+                if not indices:
+                    raise ValueError("Silinecek satır indeksleri belirtilmedi")
+                valid = [i for i in indices if i in df.index]
+                df = df.drop(index=valid)
+                df = df.reset_index(drop=True)
+                log.append(f"{len(valid)} satır indekse göre silindi")
+
+            elif op == "drop_rows_missing_pct":
+                threshold = float(params.get("threshold", 50))
+                before = len(df)
+                min_valid = int(np.ceil(len(df.columns) * (1 - threshold / 100)))
+                df = df.dropna(thresh=min_valid)
+                df = df.reset_index(drop=True)
+                log.append(f"{before - len(df)} satır silindi (eksiklik > %{threshold})")
+
+            elif op == "filter_rows":
+                fcol   = params.get("col")
+                fop    = params.get("operator")
+                fval   = params.get("value")
+                if fcol not in df.columns:
+                    raise ValueError(f"Sütun bulunamadı: {fcol}")
+                s = df[fcol]
+                # Try numeric comparison first
+                try:
+                    fval_num = float(fval)
+                    use_num = True
+                except (TypeError, ValueError):
+                    use_num = False
+                if fop == "==":
+                    mask = (s.astype(str) == str(fval)) if not use_num else (s == fval_num)
+                elif fop == "!=":
+                    mask = (s.astype(str) != str(fval)) if not use_num else (s != fval_num)
+                elif fop == ">":
+                    mask = s > fval_num
+                elif fop == ">=":
+                    mask = s >= fval_num
+                elif fop == "<":
+                    mask = s < fval_num
+                elif fop == "<=":
+                    mask = s <= fval_num
+                elif fop == "contains":
+                    mask = s.astype(str).str.contains(str(fval), na=False)
+                elif fop == "is_nan":
+                    mask = s.isna()
+                elif fop == "not_nan":
+                    mask = s.notna()
+                else:
+                    raise ValueError(f"Bilinmeyen operatör: {fop}")
+                before = len(df)
+                df = df[mask].reset_index(drop=True)
+                log.append(f"Filtre uygulandı ({fcol} {fop} {fval}): {before - len(df)} satır kaldırıldı, {len(df)} satır kaldı")
+
             elif op == "encode_label":
                 from sklearn.preprocessing import LabelEncoder
                 le = LabelEncoder()
@@ -347,11 +410,117 @@ def preprocess_data(sid: str, body: PrepRequest):
                     df[col] = (df[col] - mn) / (mx - mn)
                 log.append(f"'{col}' 0–1 aralığına normalize edildi (min={mn:.3f}, max={mx:.3f})")
 
+            elif op == "nlp_tfidf":
+                from sklearn.feature_extraction.text import TfidfVectorizer
+                max_features = int(params.get("max_features", 20))
+                texts = df[col].fillna('').astype(str)
+                vec = TfidfVectorizer(max_features=max_features)
+                mat = vec.fit_transform(texts)
+                feat_names = [f"{col}_tfidf_{f}" for f in vec.get_feature_names_out()]
+                tfidf_df = pd.DataFrame(mat.toarray(), columns=feat_names, index=df.index)
+                df = pd.concat([df, tfidf_df], axis=1)
+                log.append(f"'{col}' → TF-IDF ({len(feat_names)} özellik sütunu eklendi, max={max_features})")
+
+            elif op == "nlp_bow":
+                from sklearn.feature_extraction.text import CountVectorizer
+                max_features = int(params.get("max_features", 20))
+                texts = df[col].fillna('').astype(str)
+                vec = CountVectorizer(max_features=max_features)
+                mat = vec.fit_transform(texts)
+                feat_names = [f"{col}_bow_{f}" for f in vec.get_feature_names_out()]
+                bow_df = pd.DataFrame(mat.toarray(), columns=feat_names, index=df.index)
+                df = pd.concat([df, bow_df], axis=1)
+                log.append(f"'{col}' → Bag of Words ({len(feat_names)} özellik sütunu eklendi, max={max_features})")
+
+            elif op == "nlp_sentiment":
+                score_col = f"{col}_sentiment"
+                try:
+                    from textblob import TextBlob
+                    df[score_col] = df[col].fillna('').astype(str).apply(
+                        lambda x: round((TextBlob(x).sentiment.polarity + 1) / 2, 4)
+                    )
+                    log.append(f"'{col}' → '{score_col}' duygu skoru eklendi (0-1, TextBlob)")
+                except ImportError:
+                    _pos = {'good','great','excellent','best','love','happy','perfect','nice','wonderful','fantastic',
+                            'iyi','güzel','harika','mükemmel','seviyorum','beğendim','süper','muhteşem','başarılı'}
+                    _neg = {'bad','terrible','awful','worst','hate','poor','horrible','ugly','disappointing','never',
+                            'kötü','berbat','nefret','rezalet','beğenmedim','yetersiz','başarısız','vasat','şikâyet'}
+                    def _kw_sentiment(text):
+                        tl = str(text).lower()
+                        tokens = set(tl.split())
+                        pos = len(tokens & _pos)
+                        neg = len(tokens & _neg)
+                        total = pos + neg
+                        return round(pos / total, 4) if total else 0.5
+                    df[score_col] = df[col].fillna('').apply(_kw_sentiment)
+                    log.append(f"'{col}' → '{score_col}' duygu skoru eklendi (0-1, anahtar kelime tabanlı)")
+
+            elif op == "nlp_gemini_sentiment":
+                score_col = f"{col}_sentiment"
+                api_key = os.environ.get("GEMINI_API_KEY", "")
+                if not api_key or api_key == "YOUR_API_KEY_HERE":
+                    raise HTTPException(400, "Gemini API key bulunamadı. Lütfen .env dosyasına GEMINI_API_KEY ekleyin.")
+                texts = df[col].fillna("").astype(str).tolist()
+                # Boş metinlere 0.5 ver, gerisini Gemini'ye gönder
+                scores = [None] * len(texts)
+                non_empty_indices = [i for i, t in enumerate(texts) if t.strip()]
+                non_empty_texts = [texts[i] for i in non_empty_indices]
+                # Chunk'lara böl (500'er)
+                CHUNK = 500
+                all_chunk_scores = []
+                try:
+                    import google.generativeai as genai
+                    genai.configure(api_key=api_key)
+                    model = genai.GenerativeModel("gemini-1.5-flash")
+                    for chunk_start in range(0, len(non_empty_texts), CHUNK):
+                        chunk = non_empty_texts[chunk_start:chunk_start + CHUNK]
+                        numbered = "\n".join(f"{i+1}. {t}" for i, t in enumerate(chunk))
+                        prompt = (
+                            "Aşağıdaki metinlerin her birinin duygusunu 0.0 (çok negatif) ile 1.0 (çok pozitif) "
+                            "arasında bir ondalık sayıyla değerlendir. "
+                            "Yanıt olarak SADECE JSON sayı dizisi döndür, başka hiçbir şey yazma.\n"
+                            "Örnek format: [0.85, 0.12, 0.50]\n\n"
+                            f"{numbered}"
+                        )
+                        response = model.generate_content(prompt)
+                        raw = response.text.strip()
+                        # JSON array'i parse et
+                        match = re.search(r'\[[\d\s.,]+\]', raw)
+                        if not match:
+                            raise ValueError(f"Gemini geçersiz yanıt döndürdü: {raw[:200]}")
+                        chunk_scores = json.loads(match.group())
+                        if len(chunk_scores) != len(chunk):
+                            raise ValueError(f"Gemini {len(chunk)} metin için {len(chunk_scores)} skor döndürdü.")
+                        all_chunk_scores.extend(chunk_scores)
+                except Exception as e:
+                    raise HTTPException(400, f"Gemini hatası: {str(e)}")
+                # Sonuçları birleştir
+                for idx, score in zip(non_empty_indices, all_chunk_scores):
+                    scores[idx] = round(float(score), 4)
+                # Boş metinlere 0.5
+                for i in range(len(scores)):
+                    if scores[i] is None:
+                        scores[i] = 0.5
+                df[score_col] = scores
+                log.append(f"'{col}' → '{score_col}' duygu skoru eklendi (0-1, Gemini AI, {len(non_empty_indices)} metin değerlendirildi)")
+
             else:
                 log.append(f"Bilinmeyen işlem atlandı: {op}")
 
         except Exception as e:
             raise HTTPException(400, f"İşlem hatası ({op}{', ' + col if col else ''}): {str(e)}")
+
+    # ── Otomatik dtype yeniden çıkarımı ─────────────────────────────────────
+    # Satır silme işlemlerinden sonra metin olarak kalan sütunlar aslında
+    # sayısal olabilir (örn: Excel'deki açıklama satırı silindikten sonra).
+    for _c in list(df.columns):
+        if df[_c].dtype == object:
+            converted = pd.to_numeric(df[_c], errors="coerce")
+            # Sadece mevcut NaN olmayan değerlerin hepsini dönüştürebildiysek uygula
+            original_non_null = df[_c].notna().sum()
+            converted_non_null = converted.notna().sum()
+            if original_non_null > 0 and converted_non_null == original_non_null:
+                df[_c] = converted
 
     sessions.update(sid, df=df, result_df=None, result_metadata=None, result_info=None)
     return {"data_info": _data_info(df), "log": log}

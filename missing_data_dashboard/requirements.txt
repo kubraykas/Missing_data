@@ -11,3 +11,5 @@ seaborn>=0.13
 matplotlib>=3.7
 missingno>=0.5
 openpyxl>=3.1
+google-generativeai>=0.7
+python-dotenv>=1.0

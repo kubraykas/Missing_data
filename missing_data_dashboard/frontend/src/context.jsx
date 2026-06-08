@@ -11,6 +11,7 @@ export function AppProvider({ children }) {
   const [selectedMethod, setSelectedMethod] = useState(null)
   const [activeView, setActiveView] = useState('data')
   const [error, setError] = useState(null)
+  const [loadVersion, setLoadVersion] = useState(0)
 
   const ensureSession = useCallback(async () => {
     if (sessionId) {
@@ -29,8 +30,9 @@ export function AppProvider({ children }) {
     setHasResult(false)
     setResultInfo(null)
     setSelectedMethod(null)
-    setActiveView('prep')
+    setActiveView('data')
     setError(null)
+    setLoadVersion(v => v + 1)
   }, [])
 
   const handleResultReady = useCallback((info) => {
@@ -47,6 +49,7 @@ export function AppProvider({ children }) {
       selectedMethod, setSelectedMethod,
       activeView, setActiveView,
       error, setError,
+      loadVersion,
       ensureSession,
       handleDataLoaded,
       handleResultReady,
